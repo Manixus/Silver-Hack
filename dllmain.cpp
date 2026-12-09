@@ -1,4 +1,4 @@
-// AnixHack - menu pour GD 2.0 (Windows)
+// Silver Hack - menu pour GD 2.0 (Windows)
 // Base et adresses : TechnicalHack de thelazycat2011 (licence MIT)
 #include "includes.h"
 #include "explorer.h"
@@ -84,13 +84,13 @@ void __fastcall levelCompleteH(CCNode* s) {
 
 // ---------- Config ----------
 static void saveConfig() {
-    std::ofstream f("AnixHack.txt");
+    std::ofstream f("SilverHack.txt");
     f << noclip << ' ' << speedOn << ' ' << speed << ' ' << fpsOn << ' ' << fps << ' '
       << safeMode << ' ' << unlockAll;
     for (auto& h : hacks) f << ' ' << h.enabled;
 }
 static void loadConfig() {
-    std::ifstream f("AnixHack.txt");
+    std::ifstream f("SilverHack.txt");
     if (!f) return;
     f >> noclip >> speedOn >> speed >> fpsOn >> fps >> safeMode >> unlockAll;
     for (auto& h : hacks) { bool on = false; f >> on; if (on) setHack(h, true); }
@@ -112,7 +112,7 @@ static void render() {
     if (explorer) render_explorer_window(explorer);
 
     ImGui::SetNextWindowSize({360, 300}, ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("AnixHack") && ImGui::BeginTabBar("tabs")) {
+    if (ImGui::Begin("Silver Hack") && ImGui::BeginTabBar("tabs")) {
         if (ImGui::BeginTabItem("Joueur")) {
             ImGui::Checkbox("Noclip", &noclip);
             if (ImGui::Checkbox("Tout debloquer", &unlockAll)) {}
@@ -143,7 +143,7 @@ static DWORD WINAPI start(void*) {
     base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     // Mauvaise version de l'exe : on arrete tout
     if (!matches(0x15BAAF, {0x75,0x62}) || !matches(0x1083C0, {0x0F,0x84,0x00,0x01,0x00,0x00})) {
-        MessageBoxA(nullptr, "Cet exe n'est pas la version 2.0 attendue.", "AnixHack", MB_OK);
+        MessageBoxA(nullptr, "Cet exe n'est pas la version 2.0 attendue.", "Silver Hack", MB_OK);
         return 0;
     }
     if (MH_Initialize() != MH_OK) return 0;
