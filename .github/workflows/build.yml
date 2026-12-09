@@ -1,4 +1,4 @@
-name: Compiler AnixHack
+name: Compiler SilverHack
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -11,16 +11,16 @@ jobs:
           cd base
           git checkout fc606a0e060f29cae97ee366d1799d6650a54794
           git submodule update --init --recursive
-      - name: Mettre le code AnixHack
+      - name: Mettre le code SilverHack
         shell: bash
         run: |
           cp dllmain.cpp base/src/dllmain.cpp
-          sed -i 's/project(TechnicalHack).*/project(AnixHack)/' base/CMakeLists.txt
+          sed -i 's/project(TechnicalHack).*/project(SilverHack)/' base/CMakeLists.txt
       - name: Compiler
         run: |
           cmake -S base -B out -A Win32 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build out --config Release
       - uses: actions/upload-artifact@v4
         with:
-          name: AnixHack
-          path: out/Release/AnixHack.dll
+          name: SilverHack
+          path: out/Release/SilverHack.dll
