@@ -2,6 +2,7 @@
 // Base et adresses : TechnicalHack de thelazycat2011 (licence MIT)
 #include "includes.h"
 #include "explorer.h"
+#include <shellapi.h>
 #pragma execution_character_set("utf-8")
 #include <cstdio>
 #include <fstream>
@@ -57,18 +58,20 @@ struct Part { uintptr_t off; std::vector<uint8_t> on, orig; };
 struct Hack { std::string tab; std::string name; std::vector<Part> parts; bool enabled = false; bool custom = false; };
 
 static std::vector<Hack> hacks = {
-    {"Joueur", "restart", {{0x15BC96, {0x39,0xC0}, {0x83,0xF8}}}},
-    {"Joueur", "wave", {{0x15F46B, {0x90,0x90}, {0x75,0x0C}}}},
-    {"Joueur", "music", {
+    {"player", "restart", {{0x15BC96, {0x39,0xC0}, {0x83,0xF8}}}},
+    {"player", "wave", {{0x15F46B, {0x90,0x90}, {0x75,0x0C}}}},
+    {"player", "music", {
         {0x17B765, {0x90,0x90}, {0x75,0x3E}},
         {0x17B797, {0x90,0x90}, {0x75,0x0C}},
         {0x17D0F5, {0x90,0x90,0x90,0x90,0x90,0x90}, {0x0F,0x85,0x53,0x02,0x00,0x00}},
         {0x17D953, {0x90,0x90}, {0x75,0x41}},
         {0x17D981, {0x90,0x90,0x90,0x90,0x90}, {0xE8,0x2A,0x3F,0xEA,0xFF}}}},
-    {"Createur", "copy", {{0x1083C0, {0xE9,0x01,0x01,0x00,0x00,0x90}, {0x0F,0x84,0x00,0x01,0x00,0x00}}}},
-    {"Createur", "edit", {{0x15BAAF, {0x90,0x90}, {0x75,0x62}}}},
-    {"Createur", "verify", {{0x0594E5, {0xEB}, {0x75}}}},
-    {"Createur", "objects", {
+    {"cosmetic", "No new best popup", {{0x17B84E, {0x90,0x90,0x90,0x90,0x90}, {0xE8,0x1D,0x1F,0xFF,0xFF}}}},
+    {"cosmetic", "No death sound", {{0x17B7CA, {0x83,0xC4,0x18,0x90,0x90}, {0xE8,0x91,0x61,0xEA,0xFF}}}},
+    {"creator", "copy", {{0x1083C0, {0xE9,0x01,0x01,0x00,0x00,0x90}, {0x0F,0x84,0x00,0x01,0x00,0x00}}}},
+    {"creator", "edit", {{0x15BAAF, {0x90,0x90}, {0x75,0x62}}}},
+    {"creator", "verify", {{0x0594E5, {0xEB}, {0x75}}}},
+    {"creator", "objects", {
         {0x069910, {0xEB}, {0x74}}, {0x06B89A, {0xEB}, {0x7C}},
         {0x06BBFE, {0xEB}, {0x7C}}, {0x0EF1A7, {0xEB}, {0x75}}}},
 };
@@ -84,6 +87,13 @@ static int frames, deadFrames, deaths;
 static bool diedNow, wasDead;
 static DWORD lastPlay, startTick;
 static std::vector<DWORD> clicks;
+
+// ---------- Nouveaux hacks ----------
+static bool noParticles, noTrail, stepper, stepNow, autoClick, clickDown, deathFlash, lockCursor, onTop;
+static bool lTime, lFrames, autoSafe = true;
+static float minAcc = 0.f, clickRate = 10.f, levelTime, scale = 1.f, alpha = 0.95f;
+static float theme[3] = {0.45f, 0.50f, 0.58f}; // argent
+static ImGuiTextFilter filter;
 
 static void writeBytes(uintptr_t off, const std::vector<uint8_t>& b) {
     void* p = reinterpret_cast<void*>(base + off);
@@ -109,7 +119,7 @@ static void updateFps() {
 }
 static bool cheating() {
     for (auto& h : hacks) if (h.enabled && h.custom && h.tab == "player") return true;
-    return noclip || (speedOn && speed != 1.f);
+    return noclip || stepper || autoClick || (speedOn && speed != 1.f);
 }
 
 // ---------- Hooks ----------
@@ -120,7 +130,8 @@ bool __fastcall isColorUnlockedH(void* s, void*, int id, int type) { return unlo
 
 void(__thiscall* destroyPlayer)(CCNode*, int*);
 void __fastcall destroyPlayerH(CCNode* s, void*, int* p) {
-    if (noclip) diedNow = true;
+    bool tooLow = minAcc > 0 && frames > 60 && 100.f * (frames - deadFrames) / frames < minAcc;
+    if (noclip && !tooLow) diedNow = true;
     else destroyPlayer(s, p);
 }
 
@@ -129,14 +140,21 @@ bool __fastcall playInitH(CCNode* s, void*, int* level) {
     cheated = cheating();
     frames = deadFrames = deaths = 0;
     wasDead = false;
+    levelTime = 0;
     return playInit(s, level);
 }
 void(__thiscall* playUpdate)(CCNode*, float);
 void __fastcall playUpdateH(CCNode* s, void*, float dt) {
     if (cheating()) cheated = true; // reste vrai jusqu'au prochain niveau
+    lastPlay = GetTickCount();
+    if (stepper) {
+        if (!stepNow) return;
+        stepNow = false;
+        dt = 1.f / 60.f;
+    }
+    levelTime += dt;
     diedNow = false;
     playUpdate(s, dt);
-    lastPlay = GetTickCount();
     frames++;
     if (diedNow) { deadFrames++; if (!wasDead) deaths++; }
     wasDead = diedNow;
@@ -144,20 +162,30 @@ void __fastcall playUpdateH(CCNode* s, void*, float dt) {
 void(__fastcall* levelComplete)(CCNode*);
 void __fastcall levelCompleteH(CCNode* s) {
     // Safe mode : meme appel de sortie que le projet d'origine
-    if (safeMode || cheated) reinterpret_cast<void(__fastcall*)(CCNode*)>(base + 0x17DE80)(s);
+    if (safeMode || (autoSafe && cheated)) reinterpret_cast<void(__fastcall*)(CCNode*)>(base + 0x17DE80)(s);
     else levelComplete(s);
 }
+
+// Hooks dans libcocos2d.dll (fonctions exportees)
+void(__thiscall* particleDraw)(void*);
+void __fastcall particleDrawH(void* s, void*) { if (!noParticles) particleDraw(s); }
+void(__thiscall* trailDraw)(void*);
+void __fastcall trailDrawH(void* s, void*) { if (!noTrail) trailDraw(s); }
 
 // ---------- Config ----------
 struct Opt { const char* id; bool* v; };
 static const std::vector<Opt> opts = {
     {"noclip", &noclip}, {"speedOn", &speedOn}, {"fpsOn", &fpsOn}, {"safe", &safeMode}, {"unlock", &unlockAll},
     {"labels", &showLabels}, {"lFps", &lFps}, {"lCps", &lCps}, {"lClock", &lClock}, {"lSession", &lSession},
-    {"lDeaths", &lDeaths}, {"lAcc", &lAcc}, {"lStatus", &lStatus}, {"lText", &lText}};
+    {"lDeaths", &lDeaths}, {"lAcc", &lAcc}, {"lStatus", &lStatus}, {"lText", &lText},
+    {"noParticles", &noParticles}, {"noTrail", &noTrail}, {"flash", &deathFlash}, {"cursor", &lockCursor},
+    {"onTop", &onTop}, {"lTime", &lTime}, {"lFrames", &lFrames}, {"autoSafe", &autoSafe}};
 
 static void saveConfig() {
     std::ofstream f("SilverHack.txt");
     for (auto& o : opts) f << o.id << ' ' << *o.v << '\n';
+    f << "minAcc " << minAcc << "\nrate " << clickRate << "\nscale " << scale << "\nalpha " << alpha
+      << "\ntheme " << theme[0] << ' ' << theme[1] << ' ' << theme[2] << "\n";
     f << "speed " << speed << "\nfps " << fps << "\nlang " << language << "\ncorner " << corner
       << "\nsize " << labelSize << "\ncolor " << labelColor[0] << ' ' << labelColor[1] << ' ' << labelColor[2]
       << "\ntext " << customText << '\n';
@@ -171,6 +199,11 @@ static void loadConfig() {
         std::string id;
         in >> id;
         for (auto& o : opts) if (id == o.id) in >> *o.v;
+        if (id == "minAcc") in >> minAcc;
+        if (id == "rate") in >> clickRate;
+        if (id == "scale") in >> scale;
+        if (id == "alpha") in >> alpha;
+        if (id == "theme") in >> theme[0] >> theme[1] >> theme[2];
         if (id == "speed") in >> speed;
         if (id == "fps") in >> fps;
         if (id == "lang") in >> language;
@@ -233,6 +266,8 @@ static void drawLabels() {
     bool c1 = pressed(VK_LBUTTON), c2 = pressed(VK_SPACE), c3 = pressed(VK_UP);
     if (c1 || c2 || c3) clicks.push_back(now);
     while (!clicks.empty() && now - clicks.front() > 1000) clicks.erase(clicks.begin());
+    if (deathFlash && wasDead && now - lastPlay < 500)
+        ImGui::GetForegroundDrawList()->AddRectFilled({0, 0}, ImGui::GetIO().DisplaySize, IM_COL32(255, 0, 0, 60));
     if (!showLabels) return;
 
     std::vector<std::string> lines;
@@ -249,6 +284,8 @@ static void drawLabels() {
         snprintf(buf, sizeof(buf), "%lu:%02lu:%02lu", sec / 3600, sec / 60 % 60, sec % 60); lines.push_back(buf);
     }
     bool playing = now - lastPlay < 500;
+    if (playing && lTime) { snprintf(buf, sizeof(buf), "Time: %.1f s", levelTime); lines.push_back(buf); }
+    if (playing && lFrames) lines.push_back("Frame: " + std::to_string(frames));
     if (playing && lDeaths) lines.push_back(std::string(T(k_deaths)) + ": " + std::to_string(deaths));
     if (playing && lAcc && frames) {
         snprintf(buf, sizeof(buf), "%.2f%%", 100.f * (frames - deadFrames) / frames);
@@ -269,76 +306,159 @@ static void drawLabels() {
         y += labelSize;
     }
 }
+// Case a cocher filtree par la barre de recherche
+static bool box(const std::string& label, bool* v) {
+    std::string visibleName = label.substr(0, label.find("###"));
+    if (!filter.PassFilter(visibleName.c_str())) return false;
+    return ImGui::Checkbox(label.c_str(), v);
+}
 static void patchList(const char* tab) {
+    static const char* codes[] = {"restart", "wave", "music", "copy", "edit", "verify", "objects"};
+    static const Key keys[] = {k_restart, k_wave, k_music, k_copy, k_edit, k_verify, k_objects};
     for (auto& h : hacks) {
         if (h.tab != tab) continue;
         bool on = h.enabled;
         std::string name = h.name;
-        for (int k = 0; k < 7; k++) {
-            static const char* codes[] = {"restart", "wave", "music", "copy", "edit", "verify", "objects"};
-            static const Key keys[] = {k_restart, k_wave, k_music, k_copy, k_edit, k_verify, k_objects};
-            if (!h.custom && h.name == codes[k]) name = L(keys[k]);
-        }
-        if (ImGui::Checkbox(name.c_str(), &on)) setHack(h, on);
+        for (int k = 0; k < 7; k++) if (!h.custom && h.name == codes[k]) name = L(keys[k]);
+        if (box(name, &on)) setHack(h, on);
     }
 }
+static void panel(const std::string& title, float x, float y) {
+    ImGui::SetNextWindowPos({x, y}, ImGuiCond_FirstUseEver);
+    ImGui::Begin(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::SetWindowFontScale(scale);
+    ImGui::PushItemWidth(120 * scale);
+}
+static void endPanel() { ImGui::PopItemWidth(); ImGui::End(); }
+
+static void updateWindow() {
+    static bool wasTop, wasLocked;
+    HWND win = GetForegroundWindow();
+    if (!focused()) return;
+    if (onTop != wasTop) {
+        SetWindowPos(win, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        wasTop = onTop;
+    }
+    bool lock = lockCursor && !visible && GetTickCount() - lastPlay < 500;
+    if (lock) {
+        RECT r; GetClientRect(win, &r);
+        POINT a = {r.left, r.top}, b = {r.right, r.bottom};
+        ClientToScreen(win, &a); ClientToScreen(win, &b);
+        RECT c = {a.x, a.y, b.x, b.y};
+        ClipCursor(&c);
+    } else if (wasLocked) ClipCursor(nullptr);
+    wasLocked = lock;
+}
+static void updateClicker() {
+    static DWORD last;
+    DWORD now = GetTickCount();
+    bool active = autoClick && !visible && focused() && now - lastPlay < 500;
+    if (active && now - last >= (DWORD)(500.f / clickRate)) {
+        clickDown = !clickDown;
+        keybd_event(VK_SPACE, 0, clickDown ? 0 : KEYEVENTF_KEYUP, 0);
+        last = now;
+    } else if (!active && clickDown) {
+        clickDown = false;
+        keybd_event(VK_SPACE, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+static void disableCheats() {
+    noclip = speedOn = stepper = autoClick = false;
+    for (auto& h : hacks) if (h.custom && h.enabled) setHack(h, false);
+    updateSpeed();
+}
+
 static void render() {
     if (fpsOn && fps >= 30 && CCDirector::sharedDirector()->getAnimationInterval() != 1.0 / fps) updateFps();
     if (pressed(VK_F1)) noclip = !noclip;
     if (pressed(VK_F2)) { speedOn = !speedOn; updateSpeed(); }
     if (pressed(VK_F3)) showLabels = !showLabels;
+    if (pressed('C') && stepper) stepNow = true;
+    updateClicker();
+    updateWindow();
     drawLabels();
     if (!visible) return;
     if (explorer) render_explorer_window(explorer);
 
-    ImGui::SetNextWindowSize({520, 420}, ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Silver Hack") && ImGui::BeginTabBar("tabs")) {
-        if (ImGui::BeginTabItem(L(k_player).c_str())) {
-            ImGui::Checkbox("Noclip", &noclip);
-            ImGui::Checkbox(L(k_unlock).c_str(), &unlockAll);
-            patchList("player");
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(L(k_global).c_str())) {
-            if (ImGui::Checkbox("Speedhack", &speedOn)) updateSpeed();
-            if (ImGui::SliderFloat(L(k_speed).c_str(), &speed, 0.1f, 3.f)) updateSpeed();
-            if (ImGui::Checkbox("FPS bypass", &fpsOn)) updateFps();
-            if (ImGui::InputFloat("FPS", &fps)) updateFps();
-            ImGui::Checkbox(L(k_safe).c_str(), &safeMode);
-            ImGui::TextUnformatted(T(k_keys));
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(L(k_creator).c_str())) {
-            patchList("creator");
-            if (ImGui::Button("Cocos Explorer")) explorer = !explorer;
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(L(k_labels).c_str())) {
-            ImGui::Checkbox(L(k_labels).c_str(), &showLabels);
-            ImGui::Separator();
-            ImGui::Checkbox("FPS", &lFps);
-            ImGui::Checkbox("CPS", &lCps);
-            ImGui::Checkbox(L(k_clock).c_str(), &lClock);
-            ImGui::Checkbox(L(k_session).c_str(), &lSession);
-            ImGui::Checkbox(L(k_deaths).c_str(), &lDeaths);
-            ImGui::Checkbox(L(k_accuracy).c_str(), &lAcc);
-            ImGui::Checkbox(L(k_status).c_str(), &lStatus);
-            ImGui::Checkbox(L(k_text).c_str(), &lText);
-            ImGui::InputText("##text", customText, sizeof(customText));
-            ImGui::SliderInt(L(k_corner).c_str(), &corner, 0, 3);
-            ImGui::SliderFloat(L(k_size).c_str(), &labelSize, 10.f, 40.f);
-            ImGui::ColorEdit3(L(k_color).c_str(), labelColor);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(L(k_settings).c_str())) {
-            const char* names[] = {"Français", "English", "Español", "Русский", "Deutsch", "Português", "Italiano"};
-            ImGui::Combo(L(k_language).c_str(), &language, names, 7);
-            if (ImGui::Button(L(k_save).c_str())) saveConfig();
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
-    }
-    ImGui::End();
+    ImVec4 col(theme[0], theme[1], theme[2], 1);
+    ImGui::PushStyleColor(ImGuiCol_TitleBg, col);
+    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, col);
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1, 1, 1, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+
+    panel("Silver Hack", 10, 10);
+    filter.Draw("##search", 150 * scale);
+    const char* names[] = {"Français", "English", "Español", "Русский", "Deutsch", "Português", "Italiano"};
+    ImGui::Combo(L(k_language).c_str(), &language, names, 7);
+    ImGui::SliderFloat("UI scale", &scale, 0.8f, 1.6f);
+    ImGui::SliderFloat("Opacity", &alpha, 0.4f, 1.f);
+    ImGui::ColorEdit3("Theme", theme, ImGuiColorEditFlags_NoInputs);
+    if (ImGui::Button(L(k_save).c_str())) saveConfig();
+    ImGui::TextUnformatted(T(k_keys));
+    endPanel();
+
+    panel(L(k_player), 260, 10);
+    box("Noclip", &noclip);
+    ImGui::SliderFloat("Min accuracy", &minAcc, 0.f, 100.f, "%.0f%%");
+    box("Noclip death flash", &deathFlash);
+    box("Frame stepper (C)", &stepper);
+    box("Auto clicker", &autoClick);
+    ImGui::SliderFloat("CPS", &clickRate, 1.f, 30.f, "%.0f");
+    box(L(k_unlock), &unlockAll);
+    patchList("player");
+    endPanel();
+
+    panel("Cosmetic", 520, 10);
+    box("No particles", &noParticles);
+    box("No trail", &noTrail);
+    patchList("cosmetic");
+    endPanel();
+
+    panel(L(k_creator), 520, 180);
+    patchList("creator");
+    if (ImGui::Button("Cocos Explorer")) explorer = !explorer;
+    endPanel();
+
+    panel(L(k_global), 10, 260);
+    if (box("Speedhack", &speedOn)) updateSpeed();
+    if (ImGui::SliderFloat(L(k_speed).c_str(), &speed, 0.1f, 3.f)) updateSpeed();
+    if (box("FPS bypass", &fpsOn)) updateFps();
+    if (ImGui::InputFloat("FPS", &fps)) updateFps();
+    box("Lock cursor", &lockCursor);
+    box("Always on top", &onTop);
+    if (ImGui::Button("Resources")) ShellExecuteA(nullptr, "open", "Resources", nullptr, nullptr, SW_SHOWNORMAL);
+    ImGui::SameLine();
+    if (ImGui::Button("AppData")) { char local[MAX_PATH]; ExpandEnvironmentStringsA("%LOCALAPPDATA%", local, MAX_PATH); ShellExecuteA(nullptr, "explore", local, nullptr, nullptr, SW_SHOWNORMAL); }
+    endPanel();
+
+    panel("Cheat safety", 260, 360);
+    box(L(k_safe), &safeMode);
+    box("Auto safe mode", &autoSafe);
+    if (ImGui::Button("Disable cheats")) disableCheats();
+    ImGui::TextUnformatted(T(cheated || cheating() ? k_cheat : k_clean));
+    endPanel();
+
+    panel(L(k_labels), 780, 10);
+    box(L(k_labels), &showLabels);
+    ImGui::Separator();
+    box("FPS", &lFps);
+    box("CPS", &lCps);
+    box(L(k_clock), &lClock);
+    box(L(k_session), &lSession);
+    box("Level time", &lTime);
+    box("Frame counter", &lFrames);
+    box(L(k_deaths), &lDeaths);
+    box(L(k_accuracy), &lAcc);
+    box(L(k_status), &lStatus);
+    box(L(k_text), &lText);
+    ImGui::InputText("##text", customText, sizeof(customText));
+    ImGui::SliderInt(L(k_corner).c_str(), &corner, 0, 3);
+    ImGui::SliderFloat(L(k_size).c_str(), &labelSize, 10.f, 40.f);
+    ImGui::ColorEdit3(L(k_color).c_str(), labelColor, ImGuiColorEditFlags_NoInputs);
+    endPanel();
+
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(3);
 }
 // Police avec accents et cyrillique (sinon le russe affiche des ?)
 static void initFont() {
@@ -375,6 +495,9 @@ static DWORD WINAPI start(void*) {
     Hook(base + 0x16AB80, playInitH, playInit);
     Hook(base + 0x170F30, playUpdateH, playUpdate);
     Hook(base + 0x16C830, levelCompleteH, levelComplete);
+    HMODULE cocos = GetModuleHandleA("libcocos2d.dll");
+    if (auto p = GetProcAddress(cocos, "?draw@CCParticleSystemQuad@cocos2d@@UAEXXZ")) Hook(p, particleDrawH, particleDraw);
+    if (auto t = GetProcAddress(cocos, "?draw@CCMotionStreak@cocos2d@@UAEXXZ")) Hook(t, trailDrawH, trailDraw);
     MH_EnableHook(MH_ALL_HOOKS);
     loadConfig();
     return 0;
